@@ -4,7 +4,7 @@ from enum import StrEnum
 from typing import Literal, List, TypeAlias, Any
 from pydantic import BaseModel, Field, AnyUrl, field_serializer, ConfigDict
 
-from .._utils._common import _generate_id
+from .._utils._common import _generate_id, _generate_timestamp
 from ..permission import PermissionRule
 
 
@@ -15,16 +15,35 @@ class TextBlock(BaseModel):
     """The type of the text block, which is always 'text'."""
     text: str
     """The text content of the block."""
+    continues_text: bool = Field(default=False, exclude_if=lambda v: not v)
+    """Join to the previous text without inserting a separator."""
     id: str = Field(default_factory=_generate_id)
     """The unique identifier of the block."""
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the block"""
+    finished_at: str | None = None
+    """The finished time of the block"""
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Treat text blocks from older pickles as independent blocks."""
+        super().__setstate__(state)
+        self.__dict__.setdefault("continues_text", False)
 
 
 class ThinkingBlock(BaseModel):
     """The thinking block.
 
-    Allows extra provider-specific fields (e.g. Anthropic's ``signature``)
-    via ``extra="allow"`` so that model implementations can pass
-    arbitrary metadata without subclassing.
+    Allows extra provider-specific fields (e.g. Anthropic's ``signature``,
+    ``redacted_thinking_data``) via ``extra="allow"`` so that model
+    implementations can pass arbitrary metadata without subclassing.
+
+    .. note::
+        Anthropic's ``redacted_thinking`` blocks are also stored as
+        ``ThinkingBlock`` instances with ``thinking=""`` and the
+        encrypted payload in the ``redacted_thinking_data`` extra
+        field. Callers filtering by ``type=="thinking"`` (e.g.
+        ``get_content_blocks``) will receive both visible and
+        redacted blocks.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -35,6 +54,10 @@ class ThinkingBlock(BaseModel):
     """The thinking content of the block."""
     id: str = Field(default_factory=_generate_id)
     """The unique identifier of the block."""
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the block"""
+    finished_at: str | None = None
+    """The finished time of the block"""
 
 
 class Base64Source(BaseModel):
@@ -65,7 +88,16 @@ class URLSource(BaseModel):
 
 
 class DataBlock(BaseModel):
-    """The data block for binary content (images, audio, video, etc.)."""
+    """The data block for binary content (images, audio, video, etc.).
+
+    Allows extra provider-specific fields (e.g. OpenAI's ``detail``,
+    DashScope's ``fps``) via ``extra="allow"`` so users can attach media
+    processing parameters without subclassing. Formatters decide where these
+    extras belong in the target API payload because providers use different
+    nesting rules.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["data"] = "data"
     """The type of the data block, which is always 'data'."""
@@ -76,6 +108,10 @@ class DataBlock(BaseModel):
     a URL."""
     name: str | None = None
     """The name of the data block, which is optional."""
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the block"""
+    finished_at: str | None = None
+    """The finished time of the block"""
 
 
 class HintBlock(BaseModel):
@@ -99,6 +135,19 @@ class HintBlock(BaseModel):
     """The sender or origin of this hint. For team messages this is the
     sender's display name (e.g. ``"alice"``); for system notifications
     it may be ``"system"`` or ``None``."""
+    source_role: Literal["user", "assistant", "system"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    """Original message role, set by a trusted steering input adapter.
+
+    A source label or hint text alone must not establish this provenance.
+    Hints from tools, retrieval, and team inboxes leave this unset.
+    """
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the block"""
+    finished_at: str | None = Field(default_factory=_generate_timestamp)
+    """The finished time of the block"""
 
 
 class ToolCallState(StrEnum):
@@ -152,6 +201,10 @@ class ToolCallBlock(BaseModel):
     suggested_rules: list[PermissionRule] = Field(default_factory=list)
     """The suggestions for this tool call when asking user, used to maintain
     the suggestions across requests."""
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the block"""
+    finished_at: str | None = None
+    """The finished time of the block"""
 
 
 class ToolResultState(StrEnum):
@@ -182,6 +235,10 @@ class ToolResultBlock(BaseModel):
     """The execution state of the tool."""
     metadata: dict[str, Any] = Field(default_factory=dict)
     """The metadata of the tool result block."""
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the block"""
+    finished_at: str | None = None
+    """The finished time of the block"""
 
 
 ContentBlock: TypeAlias = (

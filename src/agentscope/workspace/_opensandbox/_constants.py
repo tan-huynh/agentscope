@@ -12,11 +12,14 @@ base class, not here.
 
 #: Default OpenSandbox image. The slim Python image is small but still
 #: has enough package-manager support for installing curl, certificates,
-#: ripgrep, and procps during bootstrap.
+#: and ripgrep during bootstrap.
 DEFAULT_IMAGE = "python:3.11-slim"
 
-#: Default keep-alive timeout in seconds for newly-created sandboxes.
+#: Default sandbox lease in seconds.
 DEFAULT_TIMEOUT = 300
+
+#: Fraction of the lease to wait after a successful renewal.
+DEFAULT_RENEW_INTERVAL_RATIO = 0.5
 
 #: Per-command timeout for first-time bootstrap shell commands.
 BOOTSTRAP_COMMAND_TIMEOUT = 600.0

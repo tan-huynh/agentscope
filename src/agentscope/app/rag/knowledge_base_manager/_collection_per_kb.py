@@ -14,27 +14,41 @@ dimension supported by their embedding model.
 The collection name is generated as ``kb_<uuid_hex>`` (no user id is
 encoded, since storage does the user-scoped authorisation).
 """
-from typing import TYPE_CHECKING
+import asyncio
+from typing import TYPE_CHECKING, cast
 
 from ._base import KnowledgeBaseManagerBase
 from ._dimension_policy import DimensionPolicy, DimensionPolicyKind
 from ._errors import KnowledgeBaseNotFoundError
-from ...._logging import logger
 from ....rag import KnowledgeBase
-from ..._service._embedding import get_embedding_model
-from ...storage import KnowledgeBaseRecord
+from ....rag._vdb._vector_store import _rollback_collection
+from ..._service._embedding import build_embedding_model
+from ...storage import KnowledgeBaseRecord, KnowledgeBaseData
 
 if TYPE_CHECKING:
-    from ...storage import EmbeddingModelConfig
+    from ....embedding import EmbeddingModelBase
+    from ...storage import ChunkerConfig, EmbeddingModelConfig
+
+
+async def _get_lazy_knowledge(
+    manager: KnowledgeBaseManagerBase,
+    user_id: str,
+    knowledge_base_id: str,
+) -> KnowledgeBase:
+    """Opt in only when the manager uses the default runtime binding."""
+    resolve = manager.get_knowledge
+    default = CollectionPerKbManager.get_knowledge
+    if getattr(resolve, "__func__", None) is default:
+        bound = cast(CollectionPerKbManager, manager)
+        return await bound.get_knowledge(user_id, knowledge_base_id, lazy=True)
+    return await resolve(user_id, knowledge_base_id)
 
 
 class CollectionPerKbManager(KnowledgeBaseManagerBase):
     """One-collection-per-KB knowledge base manager.
 
-    Each knowledge base maps to one collection in the bound
-    :class:`~agentscope.rag.VectorStoreBase`.  The collection is
-    created at :meth:`create_knowledge_base` time and dropped at
-    :meth:`delete_knowledge_base` time.
+    Uploads and rebuilds share the KB collection. Deleting the KB drops
+    that collection.
     """
 
     async def get_dimension_policy(self) -> DimensionPolicy:
@@ -55,6 +69,7 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         name: str,
         description: str,
         embedding_model_config: "EmbeddingModelConfig",
+        chunker_config: "ChunkerConfig | None" = None,
     ) -> KnowledgeBaseRecord:
         """Allocate a new collection and persist the knowledge base record.
 
@@ -67,6 +82,9 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 Free-form description.
             embedding_model_config (`EmbeddingModelConfig`):
                 Embedding model configuration; pinned to the record.
+            chunker_config (`ChunkerConfig | None`, optional):
+                Chunker configuration; pinned to the record.  ``None``
+                leaves the record without a pinned chunker (legacy).
 
         Returns:
             `KnowledgeBaseRecord`:
@@ -74,34 +92,34 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         """
         record = KnowledgeBaseRecord(
             user_id=user_id,
-            name=name,
-            description=description,
-            embedding_model_config=embedding_model_config,
-            collection_name="",
+            data=KnowledgeBaseData(
+                name=name,
+                description=description,
+                embedding_model_config=embedding_model_config,
+                chunker_config=chunker_config,
+                collection_name="",
+            ),
         )
-        record.collection_name = f"kb_{record.id}"
+        collection = f"kb_{record.id}"
+        record.data.collection_name = collection
+        dimensions = embedding_model_config.dimensions
+        rollback = await self._vector_store.allocate_document_collection(
+            collection,
+            dimensions,
+        )
+        try:
+            await self._vector_store.ensure_search_index(
+                collection,
+                dimensions,
+            )
+        except (Exception, asyncio.CancelledError):
+            await _rollback_collection(collection, rollback)
+            raise
 
-        await self._vector_store.create_collection(
-            name=record.collection_name,
-            dimensions=embedding_model_config.dimensions,
-        )
         try:
             return await self._storage.upsert_knowledge_base(user_id, record)
         except Exception:
-            # Compensating delete must not shadow the original exception:
-            # if the delete itself raises, the caller would be misdirected
-            # to investigate the wrong error and the orphan collection
-            # would leave no trace.
-            try:
-                await self._vector_store.delete_collection(
-                    record.collection_name,
-                )
-            except Exception:  # noqa: BLE001 — best-effort cleanup
-                logger.exception(
-                    "Failed to drop orphan collection %r after "
-                    "upsert_knowledge_base failed; collection leaked.",
-                    record.collection_name,
-                )
+            await _rollback_collection(collection, rollback)
             raise
 
     async def delete_knowledge_base(
@@ -129,8 +147,14 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         if record is None:
             return False
 
-        if await self._vector_store.has_collection(record.collection_name):
-            await self._vector_store.delete_collection(record.collection_name)
+        # Fence delayed writers if collection removal outlives the KB lock.
+        if not record.data.deletion_pending:
+            record.data.deletion_pending = True
+            record.data.reindex_pending = False
+            await self._storage.upsert_knowledge_base(user_id, record)
+        collection = record.data.collection_name
+        if collection and await self._vector_store.has_collection(collection):
+            await self._vector_store.delete_collection(collection)
         return await self._storage.delete_knowledge_base(
             user_id,
             knowledge_base_id,
@@ -140,24 +164,27 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
         self,
         user_id: str,
         knowledge_base_id: str,
+        *,
+        lazy: bool = False,
     ) -> KnowledgeBase:
         """Resolve a :class:`KnowledgeBase` runtime for one knowledge base.
 
         Looks the record up in storage (raising
         :class:`KnowledgeBaseNotFoundError` for unknown / un-owned
-        ids), constructs the embedding model from the pinned
-        credential, and returns a ready-to-use handle bound to the
-        record's collection.
+        ids) and binds the stored collection and owner's model.
 
         Args:
             user_id (`str`):
                 The owner user id.
             knowledge_base_id (`str`):
                 The knowledge base id.
+            lazy (`bool`, optional):
+                Defer credential lookup and model construction until
+                search, indexing or explicit ``get_embedding_model()``.
 
         Returns:
             `KnowledgeBase`:
-                A runtime handle bound to this knowledge base.
+                A handle with a synchronously accessible model by default.
 
         Raises:
             `KnowledgeBaseNotFoundError`:
@@ -173,16 +200,30 @@ class CollectionPerKbManager(KnowledgeBaseManagerBase):
                 f"Knowledge base {knowledge_base_id!r} not found.",
             )
 
-        embedding_model = await get_embedding_model(
-            user_id=user_id,
-            config=record.embedding_model_config,
-            storage=self._storage,
-        )
-        return KnowledgeBase(
-            name=record.name,
-            description=record.description,
-            embedding_model=embedding_model,
+        config = record.data.embedding_model_config
+
+        async def load_model() -> "EmbeddingModelBase":
+            credential = await self._storage.get_credential(
+                record.user_id,
+                config.credential_id,
+            )
+            if credential is None:
+                raise KnowledgeBaseNotFoundError(
+                    f"Credential {config.credential_id!r} for "
+                    f"knowledge base {knowledge_base_id!r} not found.",
+                )
+            return build_embedding_model(credential, config)
+
+        knowledge = KnowledgeBase(
+            name=record.data.name,
+            description=record.data.description,
+            embedding_model=None,
+            model_loader=load_model,
+            dimensions=config.dimensions,
             vector_store=self._vector_store,
-            collection=record.collection_name,
+            collection=record.data.collection_name,
             metadata_filter=None,
         )
+        if not lazy:
+            await knowledge.get_embedding_model()
+        return knowledge

@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import posixpath
 import shlex
 import tarfile
-from typing import Any
+from typing import Any, AsyncIterator
 
+from .._overwrite import WriteUnconfirmedError, overwrite_command
 from ...tool import BackendBase, ExecResult
 
 
@@ -74,6 +76,10 @@ class K8sBackend(BackendBase):
         self._pod_name = pod_name
         self._container_name = container_name
         self._workdir = workdir
+
+    async def getcwd(self) -> str:
+        """Return the same default directory used by Pod exec."""
+        return self._workdir
 
     # ── exec ───────────────────────────────────────────────────────
 
@@ -158,8 +164,6 @@ class K8sBackend(BackendBase):
                             elif channel == 2:  # stderr
                                 stderr_parts.append(payload)
                             elif channel == 3:  # error/status
-                                import json
-
                                 try:
                                     status = json.loads(
                                         payload.decode("utf-8"),
@@ -224,6 +228,11 @@ class K8sBackend(BackendBase):
         """
         dirname = posixpath.dirname(path) or "/"
         basename = posixpath.basename(path)
+
+        # Prefix option-like names with './'; BSD tar still interprets
+        # a bare '-C' specially even after an option terminator ('--').
+        if basename.startswith("-"):
+            basename = f"./{basename}"
 
         result = await self.exec_shell(
             ["tar", "cf", "-", "-C", dirname, basename],
@@ -290,8 +299,70 @@ class K8sBackend(BackendBase):
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
-        tar_bytes = buf.getvalue()
 
+        await self._exec_ws_stdin(
+            ["tar", "xf", "-", "-C", parent],
+            [buf.getvalue()],
+            path,
+        )
+
+    async def overwrite_file(self, path: str, data: bytes) -> None:
+        """Update the existing inode without extracting tar metadata."""
+        from aiohttp import ClientError
+
+        try:
+            await self._exec_ws_stdin(
+                overwrite_command(path, len(data)),
+                [data],
+                path,
+            )
+        except (ClientError, OSError) as exc:
+            raise WriteUnconfirmedError(path) from exc
+
+    async def write_stream(
+        self,
+        path: str,
+        stream: AsyncIterator[bytes],
+    ) -> None:
+        """Stream bytes into ``path`` inside the Pod.
+
+        Pipes to ``cat`` rather than ``tar`` because a tar header
+        needs the member size up front, which a stream cannot give.
+
+        Args:
+            path (`str`):
+                Destination path inside the Pod.
+            stream (`AsyncIterator[bytes]`):
+                The chunks to write, in order.
+        """
+        parent = posixpath.dirname(path) or "/"
+        await self.exec_shell(["mkdir", "-p", parent])
+        await self._exec_ws_stdin(
+            ["sh", "-c", 'cat > "$1"', "sh", path],
+            stream,
+            path,
+        )
+
+    async def _exec_ws_stdin(
+        self,
+        command: list[str],
+        stdin: AsyncIterator[bytes] | list[bytes],
+        path: str,
+    ) -> None:
+        """Run ``command`` in the Pod, feeding ``payload`` to stdin.
+
+        Args:
+            command (`list[str]`):
+                The argv to exec inside the container.
+            stdin (`AsyncIterator[bytes] | list[bytes]`):
+                Chunks written to stdin, in order.
+            path (`str`):
+                The destination path, for the error message only.
+
+        Raises:
+            `RuntimeError`:
+                If the command exits non-zero inside the Pod.
+        """
         from kubernetes_asyncio import client as k8s_client
         from kubernetes_asyncio.stream import WsApiClient
 
@@ -302,7 +373,7 @@ class K8sBackend(BackendBase):
             ws = await v1_ws.connect_get_namespaced_pod_exec(
                 self._pod_name,
                 self._namespace,
-                command=["tar", "xf", "-", "-C", parent],
+                command=command,
                 container=self._container_name,
                 stderr=True,
                 stdin=True,
@@ -311,12 +382,14 @@ class K8sBackend(BackendBase):
                 _preload_content=False,
             )
             stderr_parts: list[bytes] = []
-            exit_code = 0
 
             async with ws as sock:
-                await sock.send_bytes(
-                    bytes([0]) + tar_bytes,
-                )
+                if isinstance(stdin, list):
+                    for chunk in stdin:
+                        await sock.send_bytes(bytes([0]) + chunk)
+                else:
+                    async for chunk in stdin:
+                        await sock.send_bytes(bytes([0]) + chunk)
                 await sock.send_bytes(bytes([0]))
 
                 async for msg in sock:
@@ -334,25 +407,19 @@ class K8sBackend(BackendBase):
                     if channel == 2:
                         stderr_parts.append(payload)
                     elif channel == 3:
-                        import json
-
                         try:
-                            status = json.loads(
-                                payload.decode("utf-8"),
-                            )
-                            if status.get("status") != "Success":
-                                exit_code = 1
-                        except (
-                            json.JSONDecodeError,
-                            ValueError,
-                        ):
-                            exit_code = 1
-
-            if exit_code != 0:
-                stderr_text = b"".join(stderr_parts).decode(
-                    errors="replace",
-                )
-                raise RuntimeError(
-                    f"write_file to {path!r} failed: "
-                    f"tar xf exited {exit_code}: {stderr_text}",
-                )
+                            status = json.loads(payload)
+                        except ValueError as exc:
+                            raise WriteUnconfirmedError(path) from exc
+                        if isinstance(status, dict):
+                            if status.get("status") == "Success":
+                                return
+                            if status.get("status") == "Failure":
+                                stderr = b"".join(stderr_parts).decode(
+                                    errors="replace",
+                                )
+                                raise RuntimeError(
+                                    f"write to {path!r} failed: {stderr}",
+                                )
+                        break
+            raise WriteUnconfirmedError(path)

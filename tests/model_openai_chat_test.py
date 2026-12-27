@@ -8,15 +8,22 @@ Tests cover both non-streaming and streaming modes, verifying that:
   1 final ChatResponse (is_last=True) with the full accumulated content.
 """
 import base64
+import copy
 import io
+import json
+import struct
 import wave
+from functools import partial
 from typing import Any
 import unittest
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
 
 from utils import AnyString
 
+from agentscope.exception import ContentBlockedError
 from agentscope.message import (
     TextBlock,
     ToolCallBlock,
@@ -34,6 +41,22 @@ A = AnyString()
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _wav() -> bytes:
+    """Return a valid silent WAV instead of a header-shaped byte fixture."""
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(24000)
+        audio.writeframes(b"\x00\x00" * 24)
+    return output.getvalue()
+
+
+def _audio(format_name: str) -> dict:
+    """Build a complete audio request accepted by the provider."""
+    return {"voice": "alloy", "format": format_name}
 
 
 def _make_model(stream: bool = False) -> Any:
@@ -71,7 +94,10 @@ def _mock_completion(
         msg.tool_calls = tc_mocks
 
     choice = MagicMock()
+    choice.index = 0
+    choice.delta = None
     choice.message = msg
+    choice.finish_reason = "tool_calls" if tool_calls else "stop"
 
     resp = MagicMock()
     resp.id = response_id
@@ -90,6 +116,7 @@ def _make_stream_chunk(
     usage: dict | None = None,
     has_choices: bool = True,
     delta_audio: dict | None = None,
+    finish_reason: str | None = None,
 ) -> MagicMock:
     """Build a single mock streaming chunk."""
     chunk = MagicMock()
@@ -111,6 +138,8 @@ def _make_stream_chunk(
         delta.audio = delta_audio
         delta.tool_calls = tool_calls
         choice = MagicMock()
+        choice.index = 0
+        choice.finish_reason = finish_reason
         choice.delta = delta
         chunk.choices = [choice]
     else:
@@ -168,42 +197,136 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.model = _make_model(stream=False)
+        # Client is built eagerly in __init__; inject a mock onto the
+        # instance so create()/stream() calls hit it instead of the network.
+        self.mock_client = MagicMock()
+        self.model.client = self.mock_client
 
-    @patch("openai.AsyncClient")
-    async def test_text_response(self, mock_client_cls: MagicMock) -> None:
+    async def test_thinking_enable_nullable(self) -> None:
+        """False requests no reasoning, even with a stored effort value."""
+        self.assertIsNone(OpenAIChatModel.Parameters().thinking_enable)
+        mock_create = AsyncMock(return_value=_mock_completion(text="Hi"))
+        self.mock_client.chat.completions.create = mock_create
+
+        for params, disables_thinking in (
+            ({}, False),
+            ({"thinking_enable": None}, False),
+            ({"thinking_enable": False}, True),
+            ({"thinking_enable": True}, False),
+        ):
+            for effort in (None, "none", "high"):
+                with self.subTest(params=params, effort=effort):
+                    self.model.parameters = OpenAIChatModel.Parameters(
+                        **params,
+                        reasoning_effort=effort,
+                    )
+                    await self.model([])
+
+                    expected = {
+                        "model": "gpt-4o",
+                        "messages": [],
+                        "stream": False,
+                    }
+                    expected_effort = "none" if disables_thinking else effort
+                    if expected_effort is not None:
+                        expected["reasoning_effort"] = expected_effort
+                    self.assertEqual(mock_create.call_args.kwargs, expected)
+
+    async def test_per_request_model_alias(self) -> None:
+        """Use the requested alias even when the upstream model is absent."""
+        response = _mock_completion(text="Hello")
+        response.model = None
+        create = AsyncMock(return_value=response)
+        self.mock_client.chat.completions.create = create
+        result = await self.model([], model="alias")
+        self.assertEqual(
+            (
+                create.call_args.kwargs["model"],
+                result.model_name,
+                result.provider,
+                result.response_model,
+            ),
+            ("alias", "alias", "openai", None),
+        )
+
+    async def test_text_response(self) -> None:
         """Non-stream text response returns a single ChatResponse."""
         mock_create = AsyncMock(
             return_value=_mock_completion(text="Hello world!"),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         result = await self.model([])
 
         self.assertEqual(
             (result.is_last, result.content),
-            (True, [TextBlock.model_construct(id=A, text="Hello world!")]),
+            (
+                True,
+                [
+                    TextBlock.model_construct(
+                        id=A,
+                        created_at=A,
+                        text="Hello world!",
+                    ),
+                ],
+            ),
         )
         self.assertEqual(result.id, "resp-1")
 
-    @patch("openai.AsyncClient")
+    async def test_refusal_precedes_missing_reason(self) -> None:
+        """An explicit refusal must retain its content-block type."""
+        self.model.raise_on_refusal = True
+        response = _mock_completion()
+        response.choices[0].finish_reason = None
+        response.choices[0].message.refusal = "blocked"
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=response,
+        )
+        with self.assertRaises(ContentBlockedError) as caught:
+            await self.model([])
+        self.assertEqual(caught.exception.original_code, "refusal")
+
+    async def test_refusal_only_fills_missing_content(self) -> None:
+        """Prefer content when compatible providers also supply refusal."""
+        for content in ("Cannot help.", "Primary answer.", None, ""):
+            with self.subTest(content=content):
+                response = _mock_completion(text=content)
+                response.choices[0].message.refusal = "Cannot help."
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=response,
+                )
+
+                result = await self.model([])
+
+                self.assertEqual(
+                    (result.is_last, result.content),
+                    (
+                        True,
+                        [
+                            TextBlock.model_construct(
+                                id=A,
+                                created_at=A,
+                                text=content or "Cannot help.",
+                            ),
+                        ],
+                    ),
+                )
+
     async def test_default_thinking_enable_not_forwarded(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Default parameters do not add provider-specific extra_body."""
         mock_create = AsyncMock(
             return_value=_mock_completion(text="Hello world!"),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         await self.model([])
 
         self.assertNotIn("extra_body", mock_create.call_args.kwargs)
 
-    @patch("openai.AsyncClient")
     async def test_constructor_extra_body_forwarded(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Custom request fields are forwarded to OpenAI-compatible APIs."""
         model = OpenAIChatModel(
@@ -213,10 +336,11 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             context_size=128_000,
             extra_body={"enable_thinking": False},
         )
+        model.client = self.mock_client
         mock_create = AsyncMock(
             return_value=_mock_completion(text="Hello world!"),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         await model([])
 
@@ -225,10 +349,8 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             {"enable_thinking": False},
         )
 
-    @patch("openai.AsyncClient")
     async def test_generate_kwargs_extra_body_overrides_constructor(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Per-call extra_body overrides the constructor default."""
         model = OpenAIChatModel(
@@ -238,10 +360,11 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             context_size=128_000,
             extra_body={"enable_thinking": False},
         )
+        model.client = self.mock_client
         mock_create = AsyncMock(
             return_value=_mock_completion(text="Hello world!"),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         await model([], extra_body={"custom_option": "value"})
 
@@ -250,10 +373,8 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             {"custom_option": "value"},
         )
 
-    @patch("openai.AsyncClient")
     async def test_tool_call_response(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Non-stream tool call response creates ToolCallBlocks."""
         mock_create = AsyncMock(
@@ -267,7 +388,7 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 ],
             ),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         result = await self.model([])
 
@@ -276,8 +397,9 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             (
                 True,
                 [
-                    ToolCallBlock(
+                    ToolCallBlock.model_construct(
                         id="call-1",
+                        created_at=A,
                         name="get_weather",
                         input='{"city":"Beijing"}',
                     ),
@@ -285,10 +407,8 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             ),
         )
 
-    @patch("openai.AsyncClient")
     async def test_audio_response(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Non-stream audio-only output yields transcript TextBlock + audio
         DataBlock."""
@@ -301,7 +421,7 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 },
             ),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         result = await self.model([])
 
@@ -312,10 +432,12 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 [
                     TextBlock.model_construct(
                         id=A,
+                        created_at=A,
                         text="Hello from audio.",
                     ),
                     DataBlock.model_construct(
                         id=A,
+                        created_at=A,
                         source=Base64Source.model_construct(
                             type="base64",
                             media_type="audio/wav",
@@ -326,10 +448,99 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
             ),
         )
 
-    @patch("openai.AsyncClient")
+    async def test_audio_response_with_voice_is_a_playable_wav(self) -> None:
+        """``voice`` forces ``pcm16``, and the result must still be a WAV.
+
+        ``voice`` is the only way to make the request carry
+        ``format: pcm16``, so it is the only way to reach the forced wire
+        format. The streaming path already re-wraps those bytes in a WAV
+        header; the non-streaming path must produce the same playable block
+        rather than headerless PCM.
+        """
+        model = OpenAIChatModel(
+            credential=OpenAICredential(api_key="test"),
+            model="gpt-4o-audio-preview",
+            stream=False,
+            context_size=128_000,
+            parameters=OpenAIChatModel.Parameters(voice="alloy"),
+        )
+        mock_client = MagicMock()
+        model.client = mock_client
+
+        pcm = b"\x01\x02" * 480
+        expected_wav = io.BytesIO()
+        with wave.open(expected_wav, "wb") as wav_writer:
+            wav_writer.setnchannels(1)
+            wav_writer.setsampwidth(2)
+            wav_writer.setframerate(24000)
+            wav_writer.writeframes(pcm)
+        expected_payload = expected_wav.getvalue()
+        expected_audio_data = base64.b64encode(expected_payload).decode()
+
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_mock_completion(
+                text=None,
+                audio={
+                    "data": base64.b64encode(pcm).decode(),
+                    "transcript": "Hello from audio.",
+                },
+            ),
+        )
+
+        result = await model([])
+
+        # The trigger: asking for audio pins the wire format to raw PCM.
+        sent = mock_client.chat.completions.create.call_args.kwargs
+        self.assertEqual(sent["audio"]["format"], "pcm16")
+
+        self.assertEqual(
+            (result.is_last, result.content),
+            (
+                True,
+                [
+                    TextBlock.model_construct(
+                        id=A,
+                        created_at=A,
+                        text="Hello from audio.",
+                    ),
+                    DataBlock.model_construct(
+                        id=A,
+                        created_at=A,
+                        source=Base64Source.model_construct(
+                            type="base64",
+                            media_type="audio/wav",
+                            data=expected_audio_data,
+                        ),
+                    ),
+                ],
+            ),
+        )
+
+        # A well-formed file, not just something a live-stream player will
+        # tolerate: the stdlib ``wave`` module reads it and the samples
+        # round-trip unchanged.
+        blocks = [b for b in result.content if isinstance(b, DataBlock)]
+        source = blocks[0].source
+        self.assertIsInstance(source, Base64Source)
+        payload = base64.b64decode(source.data)
+        self.assertEqual(payload[:4], b"RIFF")
+        self.assertEqual(
+            struct.unpack("<I", payload[4:8])[0],
+            36 + len(pcm),
+        )
+        self.assertEqual(
+            struct.unpack("<I", payload[40:44])[0],
+            len(pcm),
+        )
+        with wave.open(io.BytesIO(payload), "rb") as wav:
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getsampwidth(), 2)
+            self.assertEqual(wav.getframerate(), 24000)
+            self.assertEqual(wav.getnframes(), len(pcm) // 2)
+            self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+
     async def test_thinking_response(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Non-stream response with reasoning creates ThinkingBlock."""
         mock_create = AsyncMock(
@@ -338,7 +549,7 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 reasoning="Let me think step by step...",
             ),
         )
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         result = await self.model([])
 
@@ -349,12 +560,137 @@ class TestOpenAIChatNonStream(IsolatedAsyncioTestCase):
                 [
                     ThinkingBlock.model_construct(
                         id=A,
+                        created_at=A,
                         thinking="Let me think step by step...",
                     ),
-                    TextBlock.model_construct(id=A, text="The answer is 42."),
+                    TextBlock.model_construct(
+                        id=A,
+                        created_at=A,
+                        text="The answer is 42.",
+                    ),
                 ],
             ),
         )
+
+
+class TestOpenAIChatAudioFormat(IsolatedAsyncioTestCase):
+    """The parser and transport agree on the effective non-stream format."""
+
+    async def test_effective_audio_format_and_override_precedence(
+        self,
+    ) -> None:
+        """Instance and per-call extra_body overrides follow SDK precedence."""
+        cases = [
+            ("default_pcm", None, {}, "pcm16"),
+            ("direct_wav", None, {"audio": _audio("wav")}, "wav"),
+            ("instance_wav", {"audio": _audio("wav")}, {}, "wav"),
+            ("instance_mp3", {"audio": _audio("mp3")}, {}, "mp3"),
+            (
+                "extra_beats_direct",
+                {"audio": _audio("wav")},
+                {"audio": _audio("pcm16")},
+                "wav",
+            ),
+            (
+                "per_call_extra",
+                {"audio": _audio("mp3")},
+                {"extra_body": {"audio": _audio("wav")}},
+                "wav",
+            ),
+            (
+                "unrelated_extra",
+                {"offline_option": True},
+                {"audio": _audio("wav")},
+                "wav",
+            ),
+        ]
+        original_wav = _wav()
+        for name, extra_body, generate_kwargs, expected_format in cases:
+            with self.subTest(case=name):
+                before = copy.deepcopy((extra_body, generate_kwargs))
+                captured = []
+
+                def handle(
+                    request: httpx.Request,
+                    recorded: list,
+                ) -> httpx.Response:
+                    data = json.loads(request.content)
+                    recorded.append(data)
+                    wire_format = data["audio"]["format"]
+                    payload = {
+                        "wav": original_wav,
+                        "pcm16": b"\x00\x00" * 24,
+                        "mp3": b"ID3-offline-fixture",
+                    }[wire_format]
+                    return httpx.Response(
+                        200,
+                        json={
+                            "id": "chatcmpl-offline",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": "gpt-audio",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": None,
+                                        "audio": {
+                                            "id": "audio_1",
+                                            "data": base64.b64encode(
+                                                payload,
+                                            ).decode(),
+                                            "transcript": "hello",
+                                            "expires_at": 9999999999,
+                                        },
+                                    },
+                                    "finish_reason": "stop",
+                                },
+                            ],
+                            "usage": {
+                                "prompt_tokens": 1,
+                                "completion_tokens": 1,
+                                "total_tokens": 2,
+                            },
+                        },
+                    )
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        partial(handle, recorded=captured),
+                    ),
+                ) as client:
+                    model = OpenAIChatModel(
+                        credential=OpenAICredential(api_key="offline-test"),
+                        model="gpt-audio",
+                        stream=False,
+                        parameters=OpenAIChatModel.Parameters(voice="alloy"),
+                        extra_body=extra_body,
+                        client_kwargs={"http_client": client},
+                    )
+                    response = await model([], **generate_kwargs)
+                self.assertEqual(
+                    captured[0]["audio"]["format"],
+                    expected_format,
+                )
+                source = next(
+                    block.source
+                    for block in response.content
+                    if block.type == "data"
+                )
+                payload = base64.b64decode(source.data)
+                if expected_format == "mp3":
+                    self.assertEqual(source.media_type, "audio/mp3")
+                    self.assertEqual(payload, b"ID3-offline-fixture")
+                else:
+                    self.assertEqual(source.media_type, "audio/wav")
+                    self.assertEqual(payload, original_wav)
+                    with wave.open(io.BytesIO(payload), "rb") as audio:
+                        self.assertEqual(
+                            audio.readframes(24),
+                            b"\x00\x00" * 24,
+                        )
+                self.assertEqual((extra_body, generate_kwargs), before)
 
 
 # ---------------------------------------------------------------------------
@@ -367,25 +703,68 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         self.model = _make_model(stream=True)
+        self.mock_client = MagicMock()
+        self.model.client = self.mock_client
 
-    @patch("openai.AsyncClient")
+    async def test_stream_placeholder_and_refusal(self) -> None:
+        """Ignore empty placeholders but handle refusals before errors."""
+        self.model.raise_on_refusal = True
+        first = _make_stream_chunk(delta_text="hi", finish_reason="")
+        last = _make_stream_chunk(finish_reason="stop")
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=_MockAsyncStream([first, last]),
+        )
+        chunks = [c async for c in await self.model([])]
+        self.assertEqual(
+            [(c.is_last, c.content[0].text) for c in chunks],
+            [(False, "hi"), (True, "hi")],
+        )
+        last.choices[0].finish_reason = "unknown"
+        last.choices[0].delta.refusal = "blocked"
+        self.mock_client.chat.completions.create = AsyncMock(
+            return_value=_MockAsyncStream([last]),
+        )
+        with self.assertRaises(ContentBlockedError):
+            await anext(await self.model([]))
+
+    async def test_first_stream_eof_does_not_emit_a_final_response(
+        self,
+    ) -> None:
+        """Reject incomplete streams before reporting success."""
+        create = AsyncMock(
+            return_value=_MockAsyncStream(
+                [
+                    _make_stream_chunk(delta_text="prefix"),
+                ],
+            ),
+        )
+        self.mock_client.chat.completions.create = create
+        stream = await self.model([])
+        first = await anext(stream)
+        self.assertEqual(
+            (first.is_last, first.content[0].text),
+            (False, "prefix"),
+        )
+        with self.assertRaisesRegex(EOFError, "finish_reason"):
+            await anext(stream)
+        self.assertEqual(create.await_count, 1)
+
     async def test_stream_text_response(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Stream text yields n deltas (is_last=False) + 1 final
         (is_last=True) with full content."""
         chunks = [
             _make_stream_chunk(delta_text="Hello"),
             _make_stream_chunk(delta_text=" world"),
-            _make_stream_chunk(delta_text="!"),
+            _make_stream_chunk(delta_text="!", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 3},
             ),
         ]
         mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         gen = await self.model([])
         responses = [r async for r in gen]
@@ -393,31 +772,96 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],
             [
-                (False, [TextBlock.model_construct(id=A, text="Hello")]),
-                (False, [TextBlock.model_construct(id=A, text=" world")]),
-                (False, [TextBlock.model_construct(id=A, text="!")]),
-                (True, [TextBlock.model_construct(id=A, text="Hello world!")]),
+                (
+                    False,
+                    [
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text="Hello",
+                        ),
+                    ],
+                ),
+                (
+                    False,
+                    [
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text=" world",
+                        ),
+                    ],
+                ),
+                (
+                    False,
+                    [TextBlock.model_construct(id=A, created_at=A, text="!")],
+                ),
+                (
+                    True,
+                    [
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text="Hello world!",
+                        ),
+                    ],
+                ),
             ],
         )
         self.assertEqual(responses[-1].id, "resp-1")
 
-    @patch("openai.AsyncClient")
+    async def test_stream_refusal_only_fills_missing_content(self) -> None:
+        """Do not duplicate refusal text in deltas or the final response."""
+        for content in ("Cannot help.", "Primary answer.", None, ""):
+            with self.subTest(content=content):
+                chunk = _make_stream_chunk(
+                    delta_text=content,
+                    finish_reason="stop",
+                )
+                chunk.choices[0].delta.refusal = "Cannot help."
+                self.mock_client.chat.completions.create = AsyncMock(
+                    return_value=_MockAsyncStream([chunk]),
+                )
+
+                responses = [
+                    response async for response in await self.model([])
+                ]
+
+                self.assertEqual(
+                    [
+                        (response.is_last, response.content)
+                        for response in responses
+                    ],
+                    [
+                        (
+                            is_last,
+                            [
+                                TextBlock.model_construct(
+                                    id=A,
+                                    created_at=A,
+                                    text=content or "Cannot help.",
+                                ),
+                            ],
+                        )
+                        for is_last in (False, True)
+                    ],
+                )
+
     async def test_stream_thinking_and_text(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Stream with thinking + text yields deltas then final with both."""
         chunks = [
             _make_stream_chunk(delta_reasoning="Think"),
             _make_stream_chunk(delta_reasoning="ing..."),
-            _make_stream_chunk(delta_text="Answer"),
+            _make_stream_chunk(delta_text="Answer", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 10, "completion_tokens": 8},
             ),
         ]
         mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         gen = await self.model([])
         responses = [r async for r in gen]
@@ -427,30 +871,54 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             [
                 (
                     False,
-                    [ThinkingBlock.model_construct(id=A, thinking="Think")],
+                    [
+                        ThinkingBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            thinking="Think",
+                        ),
+                    ],
                 ),
                 (
                     False,
-                    [ThinkingBlock.model_construct(id=A, thinking="ing...")],
+                    [
+                        ThinkingBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            thinking="ing...",
+                        ),
+                    ],
                 ),
-                (False, [TextBlock.model_construct(id=A, text="Answer")]),
+                (
+                    False,
+                    [
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text="Answer",
+                        ),
+                    ],
+                ),
                 (
                     True,
                     [
                         ThinkingBlock.model_construct(
                             id=A,
+                            created_at=A,
                             thinking="Thinking...",
                         ),
-                        TextBlock.model_construct(id=A, text="Answer"),
+                        TextBlock.model_construct(
+                            id=A,
+                            created_at=A,
+                            text="Answer",
+                        ),
                     ],
                 ),
             ],
         )
 
-    @patch("openai.AsyncClient")
     async def test_stream_tool_calls(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Stream tool calls accumulate across chunks into final response."""
         chunks = [
@@ -463,6 +931,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                 tool_calls=[
                     _make_tool_call_delta(0, None, None, 'ty":"BJ"}'),
                 ],
+                finish_reason="tool_calls",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -470,7 +939,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             ),
         ]
         mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         gen = await self.model([])
         responses = [r async for r in gen]
@@ -481,8 +950,9 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                 (
                     False,
                     [
-                        ToolCallBlock(
+                        ToolCallBlock.model_construct(
                             id="call-1",
+                            created_at=A,
                             name="get_weather",
                             input='{"ci',
                         ),
@@ -491,8 +961,9 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                 (
                     False,
                     [
-                        ToolCallBlock(
+                        ToolCallBlock.model_construct(
                             id="call-1",
+                            created_at=A,
                             name="get_weather",
                             input='ty":"BJ"}',
                         ),
@@ -501,8 +972,9 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                 (
                     True,
                     [
-                        ToolCallBlock(
+                        ToolCallBlock.model_construct(
                             id="call-1",
+                            created_at=A,
                             name="get_weather",
                             input='{"city":"BJ"}',
                         ),
@@ -511,21 +983,50 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             ],
         )
 
-    @patch("openai.AsyncClient")
+    async def test_stream_tool_call_name_arriving_after_the_opening_delta(
+        self,
+    ) -> None:
+        """A late tool name replaces the placeholder recorded earlier."""
+        chunks = [
+            _make_stream_chunk(
+                tool_calls=[
+                    _make_tool_call_delta(0, "call-1", None, '{"ci'),
+                ],
+            ),
+            _make_stream_chunk(
+                tool_calls=[
+                    _make_tool_call_delta(0, None, "get_weather", 'ty":"BJ"}'),
+                ],
+                finish_reason="tool_calls",
+            ),
+            _make_stream_chunk(
+                has_choices=False,
+                usage={"prompt_tokens": 10, "completion_tokens": 5},
+            ),
+        ]
+        mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
+        self.mock_client.chat.completions.create = mock_create
+
+        gen = await self.model([])
+        responses = [r async for r in gen]
+
+        final_block = responses[-1].content[0]
+        self.assertEqual(final_block.name, "get_weather")
+        self.assertEqual(final_block.input, '{"city":"BJ"}')
+
     async def test_stream_usage_in_final(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Usage information is captured and present in final response."""
         chunks = [
-            _make_stream_chunk(delta_text="Hi"),
+            _make_stream_chunk(delta_text="Hi", finish_reason="stop"),
             _make_stream_chunk(
                 has_choices=False,
                 usage={"prompt_tokens": 100, "completion_tokens": 20},
             ),
         ]
         mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         gen = await self.model([])
         responses = [r async for r in gen]
@@ -533,17 +1034,21 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
         self.assertListEqual(
             [(r.is_last, r.content) for r in responses],
             [
-                (False, [TextBlock.model_construct(id=A, text="Hi")]),
-                (True, [TextBlock.model_construct(id=A, text="Hi")]),
+                (
+                    False,
+                    [TextBlock.model_construct(id=A, created_at=A, text="Hi")],
+                ),
+                (
+                    True,
+                    [TextBlock.model_construct(id=A, created_at=A, text="Hi")],
+                ),
             ],
         )
         self.assertEqual(responses[-1].usage.input_tokens, 100)
         self.assertEqual(responses[-1].usage.output_tokens, 20)
 
-    @patch("openai.AsyncClient")
     async def test_stream_audio_response(
         self,
-        mock_client_cls: MagicMock,
     ) -> None:
         """Stream PCM deltas produce per-chunk DataBlocks (first chunk
         prefixed with a streaming WAV header) sharing a stable id, plus a
@@ -574,6 +1079,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
                     "data": base64.b64encode(pcm3).decode(),
                     "transcript": "!",
                 },
+                finish_reason="stop",
             ),
             _make_stream_chunk(
                 has_choices=False,
@@ -581,7 +1087,7 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             ),
         ]
         mock_create = AsyncMock(return_value=_MockAsyncStream(chunks))
-        mock_client_cls.return_value.chat.completions.create = mock_create
+        self.mock_client.chat.completions.create = mock_create
 
         gen = await self.model([])
         responses = [r async for r in gen]
@@ -636,10 +1142,19 @@ class TestOpenAIChatStream(IsolatedAsyncioTestCase):
             b for b in final.content if isinstance(b, DataBlock)
         )
         wav_bytes = base64.b64decode(final_audio.source.data)
+        self.assertEqual(
+            struct.unpack("<I", wav_bytes[4:8])[0],
+            36 + len(pcm_full),
+        )
+        self.assertEqual(
+            struct.unpack("<I", wav_bytes[40:44])[0],
+            len(pcm_full),
+        )
         with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
             self.assertEqual(wav.getnchannels(), 1)
             self.assertEqual(wav.getsampwidth(), 2)
             self.assertEqual(wav.getframerate(), 24000)
+            self.assertEqual(wav.getnframes(), len(pcm_full) // 2)
             frames = wav.readframes(wav.getnframes())
         self.assertEqual(frames, pcm_full)
 

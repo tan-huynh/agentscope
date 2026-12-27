@@ -6,16 +6,23 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import shlex
+import time
 from typing import TYPE_CHECKING, Literal
 
 from ..._logging import logger
 from ...mcp import MCPClient
+from .._lease import validate_renew_interval as _validate_renew_interval
 from .._sandboxed_base import SandboxedWorkspaceBase
-from .._utils import _GATEWAY_BASE_REQUIREMENTS
+from .._utils import (
+    UV_VERSION,
+    _GATEWAY_BASE_REQUIREMENTS,
+    DEFAULT_WORKSPACE_INSTRUCTIONS,
+)
 from ._constants import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_IMAGE,
     BOOTSTRAP_COMMAND_TIMEOUT,
+    DEFAULT_RENEW_INTERVAL_RATIO,
     DEFAULT_REQUEST_TIMEOUT,
     DEFAULT_TIMEOUT,
     GATEWAY_HOME,
@@ -31,21 +38,6 @@ if TYPE_CHECKING:
         NetworkPolicy,
         SandboxInfo,
     )
-
-
-_DEFAULT_INSTRUCTIONS = """<workspace>
-You have an OpenSandbox-based workspace. All tool calls execute **inside
-the sandbox** at ``{workdir}``.
-
-Layout:
-
-```
-{workdir}
-├── data/        # offloaded multimodal files
-├── skills/      # reusable skills
-└── sessions/    # session context and tool results
-```
-</workspace>"""
 
 
 class OpenSandboxWorkspace(SandboxedWorkspaceBase):
@@ -71,6 +63,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         protocol: Literal["http", "https"] = "http",
         request_timeout_seconds: float | None = DEFAULT_REQUEST_TIMEOUT,
         timeout_seconds: int = DEFAULT_TIMEOUT,
+        renew_interval_seconds: float | None = None,
         gateway_port: int = DEFAULT_GATEWAY_PORT,
         env: dict[str, str] | None = None,
         sandbox_metadata: dict[str, str] | None = None,
@@ -78,7 +71,7 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         entrypoint: list[str] | None = None,
         network_policy: NetworkPolicy | None = None,
         extra_pip: list[str] | None = None,
-        instructions: str = _DEFAULT_INSTRUCTIONS,
+        instructions: str = DEFAULT_WORKSPACE_INSTRUCTIONS,
         default_mcps: list[MCPClient] | None = None,
         skill_paths: list[str] | None = None,
     ) -> None:
@@ -104,7 +97,11 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
                 SDK HTTP request timeout. ``None`` leaves the SDK
                 default in effect.
             timeout_seconds (`int`, defaults to `DEFAULT_TIMEOUT`):
-                Sandbox keep-alive and create/connect/resume timeout.
+                Sandbox lease and create/connect/resume timeout in seconds.
+                Renewal runs on access. Allow for long commands and idle gaps.
+            renew_interval_seconds (`float | None`, optional):
+                Seconds between renewals, shorter than the lease. ``None``
+                uses half the lease. ``0`` renews on every call.
             gateway_port (`int`, defaults to `DEFAULT_GATEWAY_PORT`):
                 TCP port the in-sandbox gateway listens on.
             env (`dict[str, str] | None`, optional):
@@ -121,8 +118,9 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
             extra_pip (`list[str] | None`, optional):
                 Extra Python packages installed into the gateway venv
                 during bootstrap.
-            instructions (`str`, defaults to `_DEFAULT_INSTRUCTIONS`):
-                System-prompt fragment template (supports ``{workdir}``).
+            instructions (`str`, defaults to `DEFAULT_WORKSPACE_INSTRUCTIONS`):
+                Instructions that will be injected into the system prompt,
+                which should receive placeholders "{workdir}".
             default_mcps (`list[MCPClient] | None`, optional):
                 MCPs registered on first init when no persisted
                 ``.mcp`` exists.
@@ -141,6 +139,12 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         self.protocol = protocol
         self.request_timeout_seconds = request_timeout_seconds
         self.timeout_seconds = timeout_seconds
+        _validate_renew_interval(timeout_seconds, renew_interval_seconds)
+        self.renew_interval_seconds = (
+            timeout_seconds * DEFAULT_RENEW_INTERVAL_RATIO
+            if renew_interval_seconds is None
+            else renew_interval_seconds
+        )
         self.gateway_port = gateway_port
         self.env = dict(env or {})
         self.sandbox_metadata = dict(sandbox_metadata or {})
@@ -151,7 +155,12 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         self.instructions = instructions
 
         self._sandbox: Sandbox | None = None
+        self._sandbox_created = False
         self._backend: OpenSandboxBackend | None = None
+        self._lease_granted_at: float | None = None
+        self._next_renew_at: float | None = None
+        self._lease_lost = False
+        self._renew_lock = asyncio.Lock()
 
     @property
     def sandbox_id(self) -> str | None:
@@ -170,14 +179,32 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         bootstrap step is idempotent, so an interrupted bootstrap
         re-runs cleanly on the next ``initialize``.
         """
+        # Only resources created by this attempt may be deleted on failure.
+        self._sandbox_created = False
         existing = await self._find_existing_sandbox()
         if existing is not None:
             self._sandbox = await self._attach_existing_sandbox(existing)
+            self._set_lease(None)
+            # Connecting or resuming does not extend the lease.
+            if not await self.prepare_for_reuse():
+                await self._teardown_backend()
+                raise RuntimeError(
+                    "OpenSandbox sandbox disappeared during "
+                    f"initialization (workspace_id={self.workspace_id!r})",
+                )
         else:
+            requested_at = time.monotonic()
             self._sandbox = await self._create_sandbox()
+            self._sandbox_created = True
+            # The server starts the lease before the SDK waits for readiness.
+            self._set_lease(requested_at)
         await self._wait_until_running()
 
-        self._backend = OpenSandboxBackend(self._sandbox, SANDBOX_WORKDIR)
+        self._backend = OpenSandboxBackend(
+            self._sandbox,
+            SANDBOX_WORKDIR,
+            prepare_for_reuse=self.prepare_for_reuse,
+        )
 
     async def _teardown_backend(self) -> None:
         """Pause the sandbox (keep filesystem) and drop the handle.
@@ -186,19 +213,82 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         :meth:`initialize` can reattach via metadata lookup and
         resume. Errors are swallowed.
         """
-        if self._sandbox is not None:
+        async with self._renew_lock:
+            sandbox = self._sandbox
+            if sandbox is None:
+                return
             try:
-                await self._sandbox.pause()
+                await sandbox.pause()
             except Exception as exc:
                 logger.warning("OpenSandboxWorkspace: pause failed: %s", exc)
             try:
-                await self._sandbox.close()
+                await sandbox.close()
             except Exception as exc:
                 logger.warning(
                     "OpenSandboxWorkspace: local close failed: %s",
                     exc,
                 )
             self._sandbox = None
+            self._set_lease(None)
+
+    def _set_lease(self, granted_at: float | None) -> None:
+        """Reset lease state, using the request start for a known grant."""
+        self._lease_granted_at = granted_at
+        self._next_renew_at = (
+            None
+            if granted_at is None
+            else granted_at + self.renew_interval_seconds
+        )
+        self._lease_lost = False
+
+    def _renewal_not_found(self, exc: BaseException) -> bool:
+        """Check for a 404 on the SDK exception or its HTTP response."""
+        status_code = getattr(exc, "status_code", None)
+        if status_code is None:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+        if status_code is None:
+            return False
+        try:
+            return int(status_code) == 404
+        except (TypeError, ValueError):
+            return False
+
+    async def prepare_for_reuse(self) -> bool:
+        """Renew on use, returning False for a missing or reclaimed sandbox.
+
+        Transient errors keep the handle usable and schedule an earlier retry.
+        """
+        async with self._renew_lock:
+            if self._sandbox is None or self._lease_lost:
+                return False
+            now = time.monotonic()
+            if self._next_renew_at is not None and now < self._next_renew_at:
+                return True
+            try:
+                await self._sandbox.renew(
+                    timedelta(seconds=self.timeout_seconds),
+                )
+            except Exception as exc:
+                if self._renewal_not_found(exc):
+                    self._lease_lost = True
+                    return False
+                logger.warning(
+                    "Failed to renew OpenSandbox workspace %r: %s",
+                    self.workspace_id,
+                    exc,
+                )
+                # Retry on use within five seconds or half the remaining
+                # lease, whichever comes first. Zero still retries every use.
+                delay = min(5.0, self.renew_interval_seconds)
+                if self._lease_granted_at is not None:
+                    expires_at = self._lease_granted_at + self.timeout_seconds
+                    if expires_at > now:
+                        delay = min(delay, (expires_at - now) / 2)
+                self._next_renew_at = now + delay
+            else:
+                self._set_lease(now)
+            return True
 
     async def get_instructions(self) -> str:
         """Return the system-prompt fragment for this workspace.
@@ -207,7 +297,10 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         the sandbox-side path (``/workspace``). The agent always sees
         sandbox-internal paths.
         """
-        return self.instructions.format(workdir=SANDBOX_WORKDIR)
+        return self.instructions.format(
+            backend="OpenSandbox",
+            workdir=self.workdir,
+        )
 
     def _connection_config(self) -> ConnectionConfig:
         """Build OpenSandbox connection config on demand."""
@@ -226,14 +319,14 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
 
     async def _find_existing_sandbox(self) -> SandboxInfo | None:
         """Return the most recent sandbox matching this workspace id."""
-        from opensandbox.models.sandboxes import SandboxFilter
+        from opensandbox.models.sandboxes import SandboxFilter, SandboxState
         from opensandbox import SandboxManager
 
         manager = await SandboxManager.create(
             connection_config=self._connection_config(),
         )
         sandbox_filter = SandboxFilter(
-            states=["RUNNING", "PAUSED"],
+            states=[SandboxState.RUNNING, SandboxState.PAUSED],
             metadata={METADATA_WORKSPACE_ID_KEY: self.workspace_id},
         )
         try:
@@ -382,19 +475,20 @@ class OpenSandboxWorkspace(SandboxedWorkspaceBase):
         pip_args = " ".join(shlex.quote(p) for p in pip_pkgs)
 
         return [
-            # 1. System packages used by bootstrap and builtin tools. The
-            # default image runs as root, so no sudo is needed. ``procps``
-            # backs gateway-process cleanup; ``ripgrep`` backs the Grep tool.
+            # System packages used by bootstrap and builtin tools. The
+            # default image runs as root, so no sudo is needed. ``ripgrep``
+            # backs the Grep tool.
             "apt-get update -qq "
             "&& apt-get install -y --no-install-recommends curl "
-            "ca-certificates procps ripgrep "
+            "ca-certificates ripgrep "
+            "&& update-ca-certificates "
             "&& rm -rf /var/lib/apt/lists/*",
-            # 2. Astral uv → /usr/local/bin (on PATH). INSTALLER_NO_MODIFY_PATH
+            # Astral uv → /usr/local/bin (on PATH). INSTALLER_NO_MODIFY_PATH
             # suppresses shell rc edits.
-            "curl -LsSf https://astral.sh/uv/install.sh "
+            f"curl -LsSf https://astral.sh/uv/{UV_VERSION}/install.sh "
             "| env UV_INSTALL_DIR=/usr/local/bin "
             "INSTALLER_NO_MODIFY_PATH=1 sh",
-            # 3. Gateway venv + base requirements + agentscope from PyPI.
+            # Gateway venv + base requirements + agentscope from PyPI.
             # ``uv venv`` creates the gateway home as a parent dir.
             f"uv venv {self._gateway_venv}",
             f"uv pip install --python {self._gateway_python} {pip_args}",

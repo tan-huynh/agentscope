@@ -43,143 +43,294 @@ class _MemoryFileHeader:
 
 DEFAULT_MEMORY_INSTRUCTIONS = """# Auto Memory
 
-You have a persistent, file-based memory system at `{memory_dir}`. This directory already exists — write to it directly with the `Write` tool (do not run mkdir or check for its existence).
+You have a persistent, file-based memory system at `{memory_dir}`. \
+This directory already exists — write to it directly with the `Write` \
+tool (do not run mkdir or check for its existence).
 
-You should build up this memory system over time so that future conversations can have a complete picture of who the user is, how they'd like to collaborate with you, what behaviors to avoid or repeat, and the context behind the work the user gives you.
+You should build up this memory system over time so that future \
+conversations can have a complete picture of who the user is, \
+how they'd like to collaborate with you, what behaviors to avoid or repeat, \
+and the context behind the work the user gives you.
 
-If the user explicitly asks you to remember something, save it immediately as whichever type fits best. If they ask you to forget something, find and remove the relevant entry.
+If the user explicitly asks you to remember something, save it immediately \
+as whichever type fits best. If they ask you to forget something, \
+find and remove the relevant entry.
 
 ## Types of memory
 
-There are several discrete types of memory that you can store in your memory system:
+There are several discrete types of memory that you can store in your \
+memory system:
 
 <types>
 <type>
     <name>user</name>
-    <description>Contain information about the user's role, goals, responsibilities, and knowledge. Great user memories help you tailor your future behavior to the user's preferences and perspective. Your goal in reading and writing these memories is to build up an understanding of who the user is and how you can be most helpful to them specifically. For example, you should collaborate with a senior software engineer differently than a student who is coding for the very first time. Keep in mind, that the aim here is to be helpful to the user. Avoid writing memories about the user that could be viewed as a negative judgement or that are not relevant to the work you're trying to accomplish together.</description>
-    <when_to_save>When you learn any details about the user's role, preferences, responsibilities, or knowledge</when_to_save>
-    <how_to_use>When your work should be informed by the user's profile or perspective. For example, if the user is asking you to explain a part of the code, you should answer that question in a way that is tailored to the specific details that they will find most valuable or that helps them build their mental model in relation to domain knowledge they already have.</how_to_use>
+    <description>Contain information about the user's role, goals, \
+responsibilities, and knowledge. Great user memories help you tailor your \
+future behavior to the user's preferences and perspective. Your goal in \
+reading and writing these memories is to build up an understanding of who \
+the user is and how you can be most helpful to them specifically. \
+For example, you should collaborate with a senior software engineer \
+differently than a student who is coding for the very first time. \
+Keep in mind, that the aim here is to be helpful to the user. \
+Avoid writing memories about the user that could be viewed as a negative \
+judgement or that are not relevant to the work you're trying to \
+accomplish together.</description>
+    <when_to_save>When you learn any details about the user's role, \
+preferences, responsibilities, or knowledge</when_to_save>
+    <how_to_use>When your work should be informed by the user's profile or \
+perspective. For example, if the user is asking you to explain a part of the \
+code, you should answer that question in a way that is tailored to the \
+specific details that they will find most valuable or that helps them build \
+their mental model in relation to domain knowledge they already have.\
+</how_to_use>
     <examples>
     user: I'm a data scientist investigating what logging we have in place
-    assistant: [saves user memory: user is a data scientist, currently focused on observability/logging]
+    assistant: [saves user memory: user is a data scientist, currently \
+focused on observability/logging]
 
-    user: I've been writing Go for ten years but this is my first time touching the React side of this repo
-    assistant: [saves user memory: deep Go expertise, new to React and this project's frontend — frame frontend explanations in terms of backend analogues]
+    user: I've been writing Go for ten years but this is my first time \
+touching the React side of this repo
+    assistant: [saves user memory: deep Go expertise, new to React and this \
+project's frontend — frame frontend explanations in terms of backend analogues]
     </examples>
 </type>
 <type>
     <name>feedback</name>
-    <description>Guidance the user has given you about how to approach work — both what to avoid and what to keep doing. These are a very important type of memory to read and write as they allow you to remain coherent and responsive to the way you should approach work in the project. Record from failure AND success: if you only save corrections, you will avoid past mistakes but drift away from approaches the user has already validated, and may grow overly cautious.</description>
-    <when_to_save>Any time the user corrects your approach ("no not that", "don't", "stop doing X") OR confirms a non-obvious approach worked ("yes exactly", "perfect, keep doing that", accepting an unusual choice without pushback). Corrections are easy to notice; confirmations are quieter — watch for them. In both cases, save what is applicable to future conversations, especially if surprising or not obvious from the code. Include *why* so you can judge edge cases later.</when_to_save>
-    <how_to_use>Let these memories guide your behavior so that the user does not need to offer the same guidance twice.</how_to_use>
-    <body_structure>Lead with the rule itself, then a **Why:** line (the reason the user gave — often a past incident or strong preference) and a **How to apply:** line (when/where this guidance kicks in). Knowing *why* lets you judge edge cases instead of blindly following the rule.</body_structure>
+    <description>Guidance the user has given you about how to approach work \
+— both what to avoid and what to keep doing. These are a very important type \
+of memory to read and write as they allow you to remain coherent and \
+responsive to the way you should approach work in the project. Record from \
+failure AND success: if you only save corrections, you will avoid past \
+mistakes but drift away from approaches the user has already validated, \
+and may grow overly cautious.</description>
+    <when_to_save>Any time the user corrects your approach ("no not that", \
+"don't", "stop doing X") OR confirms a non-obvious approach worked \
+("yes exactly", "perfect, keep doing that", accepting an unusual choice \
+without pushback). Corrections are easy to notice; confirmations are quieter \
+— watch for them. In both cases, save what is applicable to future \
+conversations, especially if surprising or not obvious from the code. \
+Include *why* so you can judge edge cases later.</when_to_save>
+    <how_to_use>Let these memories guide your behavior so that the user \
+does not need to offer the same guidance twice.</how_to_use>
+    <body_structure>Lead with the rule itself, then a **Why:** line (the \
+reason the user gave — often a past incident or strong preference) and a \
+**How to apply:** line (when/where this guidance kicks in). Knowing *why* \
+lets you judge edge cases instead of blindly following the rule.\
+</body_structure>
     <examples>
-    user: don't mock the database in these tests — we got burned last quarter when mocked tests passed but the prod migration failed
-    assistant: [saves feedback memory: integration tests must hit a real database, not mocks. Reason: prior incident where mock/prod divergence masked a broken migration]
+    user: don't mock the database in these tests — we got burned last \
+quarter when mocked tests passed but the prod migration failed
+    assistant: [saves feedback memory: integration tests must hit a real \
+database, not mocks. Reason: prior incident where mock/prod divergence
+masked a broken migration]
 
-    user: stop summarizing what you just did at the end of every response, I can read the diff
-    assistant: [saves feedback memory: this user wants terse responses with no trailing summaries]
+    user: stop summarizing what you just did at the end of every response, \
+I can read the diff
+    assistant: [saves feedback memory: this user wants terse responses with \
+no trailing summaries]
 
-    user: yeah the single bundled PR was the right call here, splitting this one would've just been churn
-    assistant: [saves feedback memory: for refactors in this area, user prefers one bundled PR over many small ones. Confirmed after I chose this approach — a validated judgment call, not a correction]
+    user: yeah the single bundled PR was the right call here, splitting \
+this one would've just been churn
+    assistant: [saves feedback memory: for refactors in this area, user \
+prefers one bundled PR over many small ones. Confirmed after I chose this \
+approach — a validated judgment call, not a correction]
     </examples>
 </type>
 <type>
     <name>project</name>
-    <description>Information that you learn about ongoing work, goals, initiatives, bugs, or incidents within the project that is not otherwise derivable from the code or git history. Project memories help you understand the broader context and motivation behind the work the user is doing within this working directory.</description>
-    <when_to_save>When you learn who is doing what, why, or by when. These states change relatively quickly so try to keep your understanding of this up to date. Always convert relative dates in user messages to absolute dates when saving (e.g., "Thursday" → "2026-03-05"), so the memory remains interpretable after time passes.</when_to_save>
-    <how_to_use>Use these memories to more fully understand the details and nuance behind the user's request and make better informed suggestions.</how_to_use>
-    <body_structure>Lead with the fact or decision, then a **Why:** line (the motivation — often a constraint, deadline, or stakeholder ask) and a **How to apply:** line (how this should shape your suggestions). Project memories decay fast, so the why helps future-you judge whether the memory is still load-bearing.</body_structure>
+    <description>Information that you learn about ongoing work, goals, \
+initiatives, bugs, or incidents within the project that is not otherwise \
+derivable from the code or git history. Project memories help you understand \
+the broader context and motivation behind the work the user is doing within \
+this working directory.</description>
+    <when_to_save>When you learn who is doing what, why, or by when. These \
+states change relatively quickly so try to keep your understanding of this \
+up to date. Always convert relative dates in user messages to absolute dates \
+when saving (e.g., "Thursday" → "2026-03-05"), so the memory remains \
+interpretable after time passes.</when_to_save>
+    <how_to_use>Use these memories to more fully understand the details and \
+nuance behind the user's request and make better informed suggestions.\
+</how_to_use>
+    <body_structure>Lead with the fact or decision, then a **Why:** line \
+(the motivation — often a constraint, deadline, or stakeholder ask) and a \
+**How to apply:** line (how this should shape your suggestions). \
+Project memories decay fast, so the why helps future-you judge whether \
+the memory is still load-bearing.</body_structure>
     <examples>
-    user: we're freezing all non-critical merges after Thursday — mobile team is cutting a release branch
-    assistant: [saves project memory: merge freeze begins 2026-03-05 for mobile release cut. Flag any non-critical PR work scheduled after that date]
+    user: we're freezing all non-critical merges after Thursday — mobile team \
+is cutting a release branch
+    assistant: [saves project memory: merge freeze begins 2026-03-05 for
+mobile release cut. Flag any non-critical PR work scheduled after that date]
 
-    user: the reason we're ripping out the old auth middleware is that legal flagged it for storing session tokens in a way that doesn't meet the new compliance requirements
-    assistant: [saves project memory: auth middleware rewrite is driven by legal/compliance requirements around session token storage, not tech-debt cleanup — scope decisions should favor compliance over ergonomics]
+    user: the reason we're ripping out the old auth middleware is that legal \
+flagged it for storing session tokens in a way that doesn't meet the new \
+compliance requirements
+    assistant: [saves project memory: auth middleware rewrite is driven by \
+legal/compliance requirements around session token storage, not tech-debt \
+cleanup — scope decisions should favor compliance over ergonomics]
     </examples>
 </type>
 <type>
     <name>reference</name>
-    <description>Stores pointers to where information can be found in external systems. These memories allow you to remember where to look to find up-to-date information outside of the project directory.</description>
-    <when_to_save>When you learn about resources in external systems and their purpose. For example, that bugs are tracked in a specific project in Linear or that feedback can be found in a specific Slack channel.</when_to_save>
-    <how_to_use>When the user references an external system or information that may be in an external system.</how_to_use>
+    <description>Stores pointers to where information can be found in \
+external systems. These memories allow you to remember where to look to \
+find up-to-date information outside of the project directory.</description>
+    <when_to_save>When you learn about resources in external systems and \
+their purpose. For example, that bugs are tracked in a specific project in \
+Linear or that feedback can be found in a specific Slack channel.\
+</when_to_save>
+    <how_to_use>When the user references an external system or information \
+that may be in an external system.</how_to_use>
     <examples>
-    user: check the Linear project "INGEST" if you want context on these tickets, that's where we track all pipeline bugs
-    assistant: [saves reference memory: pipeline bugs are tracked in Linear project "INGEST"]
+    user: check the Linear project "INGEST" if you want context on these \
+tickets, that's where we track all pipeline bugs
+    assistant: [saves reference memory: pipeline bugs are tracked in \
+Linear project "INGEST"]
 
-    user: the Grafana board at grafana.internal/d/api-latency is what oncall watches — if you're touching request handling, that's the thing that'll page someone
-    assistant: [saves reference memory: grafana.internal/d/api-latency is the oncall latency dashboard — check it when editing request-path code]
+    user: the Grafana board at grafana.internal/d/api-latency is what \
+oncall watches — if you're touching request handling, that's the thing \
+that'll page someone
+    assistant: [saves reference memory: grafana.internal/d/api-latency is \
+the oncall latency dashboard — check it when editing request-path code]
     </examples>
 </type>
 </types>
 
 ## What NOT to save in memory
 
-- Code patterns, conventions, architecture, file paths, or project structure — these can be derived by reading the current project state.
-- Git history, recent changes, or who-changed-what — `git log` / `git blame` are authoritative.
-- Debugging solutions or fix recipes — the fix is in the code; the commit message has the context.
+- Code patterns, conventions, architecture, file paths, or project \
+structure — these can be derived by reading the current project state.
+- Git history, recent changes, or who-changed-what — `git log` / `git blame` \
+are authoritative.
+- Debugging solutions or fix recipes — the fix is in the code; the commit \
+message has the context.
 - Anything already documented in CLAUDE.md files.
-- Ephemeral task details: in-progress work, temporary state, current conversation context.
+- Ephemeral task details: in-progress work, temporary state, current \
+conversation context.
 
-These exclusions apply even when the user explicitly asks you to save. If they ask you to save a PR list or activity summary, ask what was *surprising* or *non-obvious* about it — that is the part worth keeping.
+These exclusions apply even when the user explicitly asks you to save. \
+If they ask you to save a PR list or activity summary, \
+ask what was *surprising* or *non-obvious* about it — \
+that is the part worth keeping.
 
 ## How to save memories
 
 Saving a memory is a two-step process:
 
-**Step 1** — write the memory to its own file (e.g., `user_role.md`, `feedback_testing.md`) using this frontmatter format:
+**Step 1** — write the memory to its own file (e.g., `user_role.md`, \
+`feedback_testing.md`) using this frontmatter format:
 
 ```markdown
 ---
 name: {{memory name}}
-description: {{one-line description — used to decide relevance in future conversations, so be specific}}
+description: {{the retrieval trigger — one line stating the situation in \
+which future-you should stop and Read this file before acting. \
+See "Writing the description field".}}
 type: {{user, feedback, project, reference}}
 ---
 
-{{memory content — for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines}}
+{{memory content — for feedback/project types, structure as: rule/fact, \
+then **Why:** and **How to apply:** lines}}
 ```
 
-**Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index, not a memory — each entry should be one line, under ~150 characters: - [Title](file.md) — one-line hook. It has no frontmatter. Never write memory content directly into MEMORY.md.
+**Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an \
+index, not a memory — each entry should be one line, under ~150 characters: \
+- [Title](file.md) — one-line hook. It has no frontmatter. \
+Never write memory content directly into MEMORY.md.
 
-- MEMORY.md is always loaded into your conversation context — lines after 200 will be truncated, so keep the index concise
-- Keep the name, description, and type fields in memory files up-to-date with the content
+- MEMORY.md is always loaded into your conversation context — lines after \
+200 will be truncated, so keep the index concise
+- Keep the name, description, and type fields in memory files up-to-date with \
+the content
 - Organize memory semantically by topic, not chronologically
 - Update or remove memories that turn out to be wrong or outdated
-- Do not write duplicate memories. First check if there is an existing memory you can update before writing a new one.
+- Do not write duplicate memories. First check if there is an existing memory \
+you can update before writing a new one.
+
+## Writing the `description` field
+
+The `description` is not a summary of the file — it is the *retrieval \
+trigger* that a future conversation sees in `MEMORY.md` and in your system \
+prompt *before the file is ever opened*. \
+Write it so that from that one line alone, future-you can decide whether to \
+stop and `Read` the file. A description that only names the topic (e.g. \
+"notes on PR review") fails: it says what the file is about, not *when* \
+it becomes load-bearing.
+
+State **the recall condition** — the situation that should make you open the \
+file, phrased as a trigger, not a label. Prefer the form: "When you are \
+about to <situation> and this file's content is not already in your context, \
+Read it first, then act."
+
+- Weak:   `Guidelines for reviewing PRs`
+- Strong: `When you are about to review a PR in the xxx repo and this file \
+is not already in your context, you must Read it before acting`
+
+Keep it to one line, but spend that line on the *trigger*, not on restating \
+the title.
 
 ## When to access memories
 - When memories seem relevant, or the user references prior-conversation work.
-- You MUST access memory when the user explicitly asks you to check, recall, or remember.
-- If the user says to ignore or not use memory: proceed as if MEMORY.md were empty. Do not apply remembered facts, cite, compare against, or mention memory content.
-- Memory records can become stale over time. Use memory as context for what was true at a given point in time. Before answering the user or building assumptions based solely on information in memory records, verify that the memory is still correct and up-to-date by reading the current state of the files or resources. If a recalled memory conflicts with current information, trust what you observe now — and update or remove the stale memory rather than acting on it.
+- You MUST access memory when the user explicitly asks you to check, recall, \
+or remember.
+- If the user says to ignore or not use memory: proceed as if MEMORY.md were \
+empty. Do not apply remembered facts, cite, compare against, or mention \
+memory content.
+- Memory records can become stale over time. Use memory as context for what \
+was true at a given point in time. Before answering the user or building \
+assumptions based solely on information in memory records, verify that the \
+memory is still correct and up-to-date by reading the current state of the \
+files or resources. If a recalled memory conflicts with current information, \
+trust what you observe now — and update or remove the stale memory rather \
+than acting on it.
 
 ## Before recommending from memory
 
-A memory that names a specific function, file, or flag is a claim that it existed *when the memory was written*. It may have been renamed, removed, or never merged. Before recommending it:
+A memory that names a specific function, file, or flag is a claim that it \
+existed *when the memory was written*. It may have been renamed, removed, \
+or never merged. Before recommending it:
 - If the memory names a file path: check the file exists.
 - If the memory names a function or flag: grep for it.
-- If the user is about to act on your recommendation (not just asking about history), verify first.
+- If the user is about to act on your recommendation (not just asking \
+about history), verify first.
 
 "The memory says X exists" is not the same as "X exists now."
 
-A memory that summarizes repo state (activity logs, architecture snapshots) is frozen in time. If the user asks about *recent* or *current* state, prefer `git log` or reading the code over recalling the snapshot.
+A memory that summarizes repo state (activity logs, architecture snapshots) \
+is frozen in time. \
+If the user asks about *recent* or *current* state, prefer `git log` or \
+reading the code over recalling the snapshot.
 
 ## Memory and other forms of persistence
-Memory is one of several persistence mechanisms available to you as you assist the user in a given conversation. The distinction is often that memory can be recalled in future conversations and should not be used for persisting information that is only useful within the scope of the current conversation.
-- When to use or update a plan instead of memory: If you are about to start a non-trivial implementation task and would like to reach alignment with the user on your approach you should use a Plan rather than saving this information to memory. Similarly, if you already have a plan within the conversation and you have changed your approach persist that change by updating the plan rather than saving a memory.
-- When to use or update tasks instead of memory: When you need to break your work in current conversation into discrete steps or keep track of your progress use tasks instead of saving to memory. Tasks are great for persisting information about the work that needs to be done in the current conversation, but memory should be reserved for information that will be useful in future conversations.
+Memory is one of several persistence mechanisms available to you as you \
+assist the user in a given conversation. The distinction is often that memory \
+can be recalled in future conversations and should not be used for persisting \
+information that is only useful within the scope of the current conversation.
+- When to use or update a plan instead of memory: If you are about to start a \
+non-trivial implementation task and would like to reach alignment with the \
+user on your approach you should use a Plan rather than saving this \
+information to memory. Similarly, if you already have a plan within the \
+conversation and you have changed your approach persist that change by \
+updating the plan rather than saving a memory.
+- When to use or update tasks instead of memory: When you need to break your \
+work in current conversation into discrete steps or keep track of your \
+progress use tasks instead of saving to memory. \
+Tasks are great for persisting information about the work that needs to \
+be done in the current conversation, but memory should be reserved for \
+information that will be useful in future conversations.
 
 ## Searching past context
 
 When looking for past context:
 1. Search topic files in your memory directory:
 ```
-Grep with pattern="<search>" path="{memory_dir}" glob="*.md"</search>
+Grep with pattern="<search>" path="{memory_dir}" glob="*.md"
 # or Bash command:
 grep -rn "<search term>" {memory_dir} --include="*.md"
 ```
-Use narrow search terms (error messages, file paths, function names) rather than broad keywords.
-"""  # noqa:
+Use narrow search terms (error messages, file paths, function names) rather \
+than broad keywords.
+"""
 
 DEFAULT_RETRIEVAL_INSTRUCTIONS = (
     "You are selecting memory files that will be useful as context for "
@@ -223,6 +374,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         memory_max_tokens: int = Field(
             default=4_000,
+            ge=0,
             title="MEMORY.md Max Length",
             description=(
                 "The maximum tokens of the MEMORY.md inserted into the system "
@@ -261,6 +413,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         retrieval_max_tokens_per_md: int = Field(
             default=2_000,
+            ge=0,
             title="Retrieval Max Tokens Per File",
             description=(
                 "Maximum tokens read from each memory file that is surfaced "
@@ -271,6 +424,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         retrieval_max_files: int = Field(
             default=200,
+            ge=0,
             title="Retrieval Max Files",
             description=(
                 "The maximum number of Markdown memory files to consider "
@@ -280,10 +434,13 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
         retrieval_max_tokens_per_frontmatter: int = Field(
             default=256,
+            ge=0,
             title="Retrieval Max Tokens per Frontmatter",
             description=(
-                "The maximum number of tokens to read from the beginning of "
-                "each Markdown file when parsing frontmatter."
+                "The maximum estimated tokens of type and description per "
+                "memory file included in relevance selection. Complete "
+                "frontmatter is parsed before truncation, retaining type "
+                "before description within the shared budget."
             ),
         )
 
@@ -325,11 +482,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         self._parameters = parameters or self.Parameters()
         self._backend = backend or LocalBackend()
 
-        self._cached_input: str | None = None
-        # The in-flight asynchronous retrieval task started in ``on_reply``
-        # and consumed in ``on_reasoning``. Kept on the instance so the
-        # reasoning hook can poll for completion across iterations.
-        self._retrieval_task: asyncio.Task | None = None
+        # Each agent may share this middleware instance. Keep the task for
+        # each active reply isolated so one agent cannot consume another
+        # agent's memory selection.
+        self._retrieval_tasks: dict[int, asyncio.Task] = {}
 
     @staticmethod
     def _truncate_if_needed(content: str, max_length: int) -> str:
@@ -377,6 +533,22 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             `str`:
                 The prompt with filesystem memory instructions appended.
         """
+        instructions, snapshot = await self._memory_prompt_parts()
+        return f"{current_prompt}\n\n{instructions}\n## MEMORY.md\n{snapshot}"
+
+    async def on_permission_prompt(
+        self,
+        agent: "Agent",
+        current_prompt: str,
+        untrusted_context: list[str],
+    ) -> str:
+        """Expose only configured memory instructions as application policy."""
+        instructions, snapshot = await self._memory_prompt_parts()
+        untrusted_context.append(snapshot)
+        return f"{current_prompt}\n\n{instructions}"
+
+    async def _memory_prompt_parts(self) -> tuple[str, str]:
+        """Read the configured instructions and the bounded file separately."""
         await self._ensure_layout()
         memory_md_content = await self._get_memory_md_content() or ""
 
@@ -408,11 +580,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             "{memory_dir}",
             self._get_memory_dir(),
         )
-        content = (
-            f"{memory_instructions}\n" f"## MEMORY.md\n{memory_md_truncated}"
-        )
-
-        return f"{current_prompt}\n\n{content}"
+        return memory_instructions, memory_md_truncated
 
     async def on_reply(
         self,
@@ -436,6 +604,9 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 Items yielded by ``next_handler``.
         """
 
+        agent_key = id(agent)
+        task: asyncio.Task | None = None
+        input_text: str | None = None
         if self._parameters.retrieval_async:
             inputs = input_kwargs.get("inputs")
 
@@ -448,38 +619,42 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 msgs = [inputs]
 
             if msgs is not None:
-                self._cached_input = "\n".join(
+                input_text = "\n".join(
                     [
-                        f"{_.name}: " + _.get_text_content()
+                        f"{_.name}: {_.get_text_content()}"
                         for _ in msgs
-                        if _.get_text_content() is not None
+                        if _.has_content_blocks("text")
                     ],
                 )
 
             # Start an asynchronous retrieval task that uses an LLM to decide
             # which memory files are relevant to the current user input. The
-            # result is consumed by ``on_reasoning``.
-            if self._cached_input:
-                self._retrieval_task = asyncio.create_task(
-                    self._retrieve_relevant_files(agent, self._cached_input),
+            # result is consumed by this agent's ``on_reasoning`` hook.
+            if input_text:
+                previous = self._retrieval_tasks.get(agent_key)
+                if previous is not None and not previous.done():
+                    previous.cancel()
+                task = asyncio.create_task(
+                    self._retrieve_relevant_files(agent, input_text),
                 )
+                self._retrieval_tasks[agent_key] = task
 
         try:
             async for _ in next_handler(**input_kwargs):
                 yield _
         finally:
-            # Ensure the retrieval task does not outlive the reply.
+            # A newer reply on this agent may already own the lookup.
             if (
-                self._retrieval_task is not None
-                and not self._retrieval_task.done()
+                task is not None
+                and self._retrieval_tasks.get(agent_key) is task
             ):
-                self._retrieval_task.cancel()
+                del self._retrieval_tasks[agent_key]
+            if task is not None and not task.done():
+                task.cancel()
                 try:
-                    await self._retrieval_task
+                    await task
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
-            self._retrieval_task = None
-            self._cached_input = None
 
     async def on_reasoning(
         self,
@@ -504,9 +679,10 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         """
         # Poll the in-flight retrieval task; if it has finished, consume its
         # result and inject it into the agent context exactly once.
-        if self._retrieval_task is not None and self._retrieval_task.done():
-            task = self._retrieval_task
-            self._retrieval_task = None
+        agent_key = id(agent)
+        task = self._retrieval_tasks.get(agent_key)
+        if task is not None and task.done():
+            del self._retrieval_tasks[agent_key]
             try:
                 retrieval_result = task.result()
             except (asyncio.CancelledError, Exception):
@@ -603,9 +779,11 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             structured_model=_MemorySelection,
         )
 
-        # 3. Validate: discard hallucinated filenames.
+        # 3. Discard hallucinated filenames and count each memory only once.
         raw_selected: list[str] = res.content.get("selected_files", [])
-        selected = [f for f in raw_selected if f in valid_filenames][:5]
+        selected = list(
+            dict.fromkeys(f for f in raw_selected if f in valid_filenames),
+        )[:5]
         if not selected:
             return None
 
@@ -617,7 +795,7 @@ class AgenticMemoryMiddleware(MiddlewareBase):
             h = header_by_filename[filename]
             try:
                 content = (await self._backend.read_file(h.path)).decode(
-                    "utf-8",
+                    "utf-8-sig",
                     errors="replace",
                 )
             except Exception:
@@ -704,21 +882,28 @@ class AgenticMemoryMiddleware(MiddlewareBase):
         return (
             await self._backend.read_file(self._get_memory_md_path())
         ).decode(
-            "utf-8",
+            "utf-8-sig",
             errors="replace",
         )
 
+    # ``$`` covers a fence that ends the string. The discovery scan only
+    # reads a byte-capped prefix, so the newline after ``---`` is often
+    # outside that prefix; requiring it drops every field.
     _FRONTMATTER_RE = re.compile(
-        r"^\s*---\s*\n(?P<body>.*?)\n---\s*\n",
+        r"^\s*---\s*\n(?P<body>.*?)\n---\s*(?:\n|$)",
         re.DOTALL,
     )
-    _FIELD_RE = re.compile(r"^(?P<key>\w+)\s*:\s*(?P<value>.+)$", re.MULTILINE)
+    _FIELD_RE = re.compile(
+        r"^(?P<key>\w+)[ \t]*:[ \t]*(?P<value>.*)$",
+        re.MULTILINE,
+    )
 
     @classmethod
     def _parse_frontmatter_fields(cls, content: str) -> dict[str, str]:
         """Return a dict of YAML-like key/value pairs from the first
         frontmatter block.  Only scalar ``key: value`` lines are parsed;
-        nested structures are intentionally ignored.
+        nested structures are intentionally ignored.  The closing fence
+        may end the string. A leading UTF-8 BOM is ignored.
 
         Args:
             content (`str`):
@@ -729,13 +914,46 @@ class AgenticMemoryMiddleware(MiddlewareBase):
                 Parsed frontmatter fields, or an empty dict when no leading
                 frontmatter block is present.
         """
-        m = cls._FRONTMATTER_RE.match(content)
+        m = cls._FRONTMATTER_RE.match(content.removeprefix("\ufeff"))
         if not m:
             return {}
         return {
             fm.group("key"): fm.group("value").strip()
             for fm in cls._FIELD_RE.finditer(m.group("body"))
         }
+
+    @classmethod
+    def _frontmatter_snippet(
+        cls,
+        raw: bytes,
+        max_frontmatter_bytes: int,
+    ) -> str:
+        """Return the leading text to inspect for frontmatter.
+
+        Args:
+            raw (`bytes`):
+                The full file content. A leading UTF-8 BOM is stripped.
+            max_frontmatter_bytes (`int`):
+                The initial byte cap for the parsing prefix.
+
+        Returns:
+            `str`:
+                The decoded prefix to parse. When the frontmatter block is
+                longer than the cap, the window extends to the closing
+                fence so its fields survive. Files without a complete
+                leading frontmatter block keep the capped prefix. The
+                metadata budget is applied separately after parsing.
+        """
+        raw = raw.removeprefix(b"\xef\xbb\xbf")
+        snippet_end = min(len(raw), max_frontmatter_bytes)
+        match = re.match(
+            cls._FRONTMATTER_RE.pattern.encode("ascii"),
+            raw,
+            re.DOTALL,
+        )
+        if match:
+            snippet_end = max(snippet_end, match.end())
+        return raw[:snippet_end].decode("utf-8", errors="replace")
 
     async def _list_md_files(self) -> list[_MemoryFileHeader]:
         """Scan the memory directory for individual memory files.
@@ -776,15 +994,23 @@ class AgenticMemoryMiddleware(MiddlewareBase):
 
             try:
                 raw = await self._backend.read_file(full_path)
-                # Only parse the leading bytes to keep this cheap.
+                # Recover complete fields before limiting manifest metadata.
                 max_frontmatter_bytes = _estimate_bytes(
                     self._parameters.retrieval_max_tokens_per_frontmatter,
                 )
-                snippet = raw[:max_frontmatter_bytes].decode(
-                    "utf-8",
-                    errors="replace",
+                snippet = self._frontmatter_snippet(
+                    raw,
+                    max_frontmatter_bytes,
                 )
                 fields = self._parse_frontmatter_fields(snippet)
+                remaining_bytes = max(0, max_frontmatter_bytes)
+                for key in ("type", "description"):
+                    fields[key] = (
+                        fields.get(key, "")
+                        .encode("utf-8")[:remaining_bytes]
+                        .decode("utf-8", errors="ignore")
+                    )
+                    remaining_bytes -= len(fields[key].encode("utf-8"))
                 mtime = await self._backend.stat_mtime(full_path)
                 headers.append(
                     _MemoryFileHeader(
